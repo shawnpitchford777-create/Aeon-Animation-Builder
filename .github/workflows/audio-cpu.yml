@@ -1,0 +1,49 @@
+name: Aeon CPU sound effects
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/audio-cpu.yml'
+permissions:
+  contents: read
+jobs:
+  sound:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU inference runtime
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install diffusers transformers accelerate scipy soundfile huggingface_hub
+      - name: Generate a short original Foley test
+        env:
+          OMP_NUM_THREADS: '4'
+          MKL_NUM_THREADS: '4'
+        run: |
+          mkdir -p report
+          set -o pipefail
+          python - <<'PY' | tee report/test.txt
+          import torch, time, numpy as np, soundfile as sf
+          from diffusers import AudioLDMPipeline
+          torch.set_num_threads(4)
+          t=time.perf_counter()
+          pipe=AudioLDMPipeline.from_pretrained('cvssp/audioldm-s-full-v2',torch_dtype=torch.float32).to('cpu')
+          print('Load seconds:',time.perf_counter()-t,flush=True)
+          t=time.perf_counter()
+          with torch.inference_mode():
+              audio=pipe('A single old wooden chair creaking slowly in a quiet room, realistic isolated foley, no voices, no music',num_inference_steps=10,audio_length_in_s=3.0,generator=torch.Generator(device='cpu').manual_seed(42)).audios[0]
+          assert np.isfinite(audio).all() and np.max(np.abs(audio))>0.0001
+          sf.write('report/chair_creak.wav',audio,16000)
+          print('CPU generation seconds:',time.perf_counter()-t,'samples:',len(audio),'peak:',np.max(np.abs(audio)))
+          print('AUDIOLDM CPU PASS')
+          PY
+          python -m pip freeze > report/requirements.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Aeon_Audio_CPU_Test
+          path: report/
+          retention-days: 7
