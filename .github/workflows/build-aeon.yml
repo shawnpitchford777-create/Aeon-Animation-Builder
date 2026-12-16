@@ -1,0 +1,52 @@
+name: Build Aeon animation dependencies
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-aeon.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Download pinned source archives
+        run: |
+          curl --fail --location --retry 3 https://codeload.github.com/3b1b/manim/zip/fafa083a4fb274bba9cabde0b6e2f50ba6da0622 -o manim-master.zip
+          curl --fail --location --retry 3 https://codeload.github.com/MathItYT/datacut/zip/995675fe7461f0115208c9a467844525e6656988 -o datacut-0.4.5.zip
+          unzip -tq manim-master.zip
+          unzip -tq datacut-0.4.5.zip
+      - name: Create Dockerfile
+        run: |
+          cat > Dockerfile <<'DOCKERFILE'
+          FROM python:3.13-slim-trixie AS builder
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              build-essential pkg-config libcairo2-dev libpango1.0-dev libglib2.0-dev \
+              libglfw3-dev libgl-dev libegl-dev libgles-dev libvulkan-dev \
+              mesa-vulkan-drivers ffmpeg xvfb xauth git unzip \
+              && rm -rf /var/lib/apt/lists/*
+          WORKDIR /build
+          COPY manim-master.zip datacut-0.4.5.zip ./
+          RUN python -m pip install --upgrade pip setuptools wheel && \
+              python -m pip wheel --wheel-dir /wheelhouse ./manim-master.zip ./datacut-0.4.5.zip
+          RUN python -m venv /opt/studio-test && \
+              /opt/studio-test/bin/python -m pip install --no-index --find-links=/wheelhouse manimgl datacut && \
+              /opt/studio-test/bin/python -m pip check
+          FROM scratch AS export
+          COPY --from=builder /wheelhouse/ /
+          DOCKERFILE
+      - name: Build and verify offline wheels
+        run: |
+          docker build --platform linux/amd64 --target export --output type=local,dest=wheelhouse .
+          ls -lh wheelhouse
+          test "$(find wheelhouse -name '*.whl' | wc -l)" -gt 0
+      - name: Publish downloadable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aeon_Animation_Dependencies
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
