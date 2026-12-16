@@ -1,0 +1,79 @@
+name: Download Aeon AI models
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/download-models.yml'
+permissions:
+  contents: read
+jobs:
+  cpu-models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Download offline runtime wheels
+        run: |
+          mkdir -p bundle/wheels bundle/models
+          python -m pip download --only-binary=:all: --dest bundle/wheels onnxruntime==1.23.2 numpy
+          python -m pip install --no-index --find-links=bundle/wheels onnxruntime==1.23.2 numpy
+      - name: Download model weights and provenance
+        run: |
+          set -euo pipefail
+          for entry in rife:321b593:rife49.onnx u2netp:25dee37:u2netp.onnx; do
+            IFS=: read -r repo rev file <<< "$entry"
+            mkdir -p "bundle/models/$repo"
+            base="https://huggingface.co/edgetools/$repo/resolve/$rev"
+            curl --fail --location --retry 3 "$base/$file" -o "bundle/models/$repo/$file"
+            curl --fail --location --retry 3 "$base/README.md" -o "bundle/models/$repo/README.md"
+            printf '%s\n' "$base/$file" > "bundle/models/$repo/SOURCE.txt"
+          done
+          curl --fail --location --retry 3 https://huggingface.co/edgetools/rife/resolve/321b593/LICENSE -o bundle/models/rife/LICENSE
+      - name: Run actual CPU inference
+        run: |
+          python - <<'PY' | tee bundle/cpu-test.txt
+          import numpy as np
+          import onnxruntime as ort
+          import time
+          opts=ort.SessionOptions()
+          opts.intra_op_num_threads=2
+          def load(path):
+              return ort.InferenceSession(path, sess_options=opts, providers=['CPUExecutionProvider'])
+          def check(results):
+              assert results and all(np.isfinite(x).all() for x in results)
+              print('Output shapes:', [x.shape for x in results])
+          s=load('bundle/models/rife/rife49.onnx')
+          a=np.zeros((1,3,64,64),np.float32)
+          b=a.copy()
+          a[:,:,20:40,12:28]=1
+          b[:,:,20:40,20:36]=1
+          start=time.perf_counter()
+          y=s.run(None,{'img0':a,'img1':b,'timestep':np.array([0.5],np.float32)})
+          check(y)
+          assert y[0].shape==a.shape
+          print('RIFE CPU PASS', time.perf_counter()-start)
+          s=load('bundle/models/u2netp/u2netp.onnx')
+          i=s.get_inputs()[0]
+          shape=tuple(v if isinstance(v,int) and v>0 else [1,3,320,320][k] for k,v in enumerate(i.shape))
+          a=np.random.default_rng(42).random(shape,dtype=np.float32)
+          start=time.perf_counter()
+          y=s.run(None,{i.name:a})
+          check(y)
+          print('U2NetP CPU PASS', time.perf_counter()-start)
+          print('ONNX Runtime',ort.__version__)
+          PY
+        shell: bash
+      - name: Record checksums
+        run: |
+          cd bundle
+          find models wheels -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aeon_AI_CPU_Models
+          path: bundle/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
