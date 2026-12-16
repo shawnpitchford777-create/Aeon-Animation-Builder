@@ -1,0 +1,62 @@
+name: Blender CPU archive repair
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/blender-repair.yml'
+permissions:
+  contents: read
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Download and verify official Blender archive
+        run: |
+          mkdir -p parts repair
+          base=https://download.blender.org/release/Blender4.5
+          file=blender-4.5.0-linux-x64.tar.xz
+          curl -fL --retry 3 "$base/$file" -o "$file"
+          curl -fL --retry 3 "$base/blender-4.5.0.sha256" -o official.sha256
+          grep " $file\$" official.sha256 > repair/official.sha256
+          sha256sum -c repair/official.sha256
+          xz -t "$file"
+          split -b 32M -d -a 2 "$file" parts/part-
+          (cd parts && sha256sum part-*) > repair/parts.sha256
+      - name: Select replacement chunks only
+        run: |
+          cat > local.sha256 <<'EOF'
+          80f315142cbdff0e949768ac9e57ffaffe50e22fddbe2b40a1acb5d09dbb8cc2  part-00
+          74cd5831887dd40982861b25b6a6c1ca780c26a3ccecb1fdfbc7bb97e1a000cf  part-01
+          256351b8189e24a55d2f44084f2628d0b87041c2408f79dd7ae48fd6efe1f036  part-02
+          73ccf5b50de2b1a1610b04f1bd88fd8e914cebc061e54931262b28bc76961f97  part-03
+          3e3ba4b34a67ca618d38f9da4de20e81c28d30b3aca0c502798d1dcb265e9948  part-04
+          91b3fac56419811a840bbdbcd5a4967a94657e07eb2cae90f684b10062621a3d  part-05
+          eccfdacc6563e391800b60b182ee7a94da39a109208f6fa55dc627acad097e88  part-06
+          d6b90305ac20d323a8ef4ae3c9b91b59266b7d0160f4454c4800dbd9e10c3e56  part-07
+          5650efeebf4deaaf9a67eb996ee4e5328bcac0717480d0fc650245853694e0b4  part-08
+          d2c0f3dc31783f94cab347fc021bacbb494f491223dcd1d6f54623d3635d97d6  part-09
+          b4123ef939388755229c34089af30ba3dad0b675761766ba99cd950b2f4c95bf  part-10
+          65fff0ff699820168d0711865727dde8b1e372352c8a90f48938e6b5a3145b9f  part-11
+          EOF
+          comm -23 <(sort repair/parts.sha256) <(sort local.sha256) | tee repair/replacement.sha256
+          while read -r hash part; do cp "parts/$part" repair/; done < repair/replacement.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blender_Repair
+          path: repair/
+          compression-level: 0
+          retention-days: 7
+      - name: Test actual Cycles CPU rendering
+        run: |
+          tar -xf blender-4.5.0-linux-x64.tar.xz
+          b=./blender-4.5.0-linux-x64/blender
+          "$b" --version
+          mkdir -p preview
+          "$b" -b -t 2 --python-expr "import bpy; s=bpy.context.scene; s.render.engine='CYCLES'; s.cycles.device='CPU'; s.cycles.samples=4; s.render.resolution_x=320; s.render.resolution_y=180; s.render.resolution_percentage=100; s.render.filepath='//preview/cpu.png'; bpy.ops.render.render(write_still=True)"
+          test -s preview/cpu.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Blender_CPU_Preview
+          path: preview/
+          retention-days: 7
