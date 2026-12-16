@@ -1,0 +1,105 @@
+name: Aeon CPU physics and visual engines
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/cpu-physics.yml'
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Acquire Godot stable Linux x64
+        run: |
+          mkdir -p bundle/godot bundle/wheels bundle/tests
+          curl -fL --retry 3 https://github.com/godotengine/godot-builds/releases/download/4.5.1-stable/Godot_v4.5.1-stable_linux.x86_64.zip -o /tmp/godot.zip
+          echo '02ec53d1cc7dbb9cc6355393c61b9ab43d1244751a124f10248a4802830788cd  /tmp/godot.zip' | sha256sum -c -
+          unzip -q /tmp/godot.zip -d bundle/godot
+          chmod +x bundle/godot/Godot_v4.5.1-stable_linux.x86_64
+          bundle/godot/Godot_v4.5.1-stable_linux.x86_64 --headless --version
+          curl -fL https://raw.githubusercontent.com/godotengine/godot/4.5.1-stable/LICENSE.txt -o bundle/godot/LICENSE.txt
+      - name: Acquire MuJoCo offline wheels
+        run: |
+          python -m pip download --only-binary=:all: --dest bundle/wheels mujoco==3.3.7
+          python -m pip install --no-index --find-links=bundle/wheels mujoco==3.3.7
+          python -m pip check
+      - name: Verify CPU physics and joint movement
+        run: |
+          set -o pipefail
+          python - <<'PY' | tee bundle/tests/mujoco.txt
+          import mujoco, numpy as np
+          xml='<mujoco><option timestep="0.002"/><worldbody><geom type="plane" size="5 5 .1"/><body pos="0 0 2"><freejoint/><geom type="sphere" size=".1" mass="1"/></body><body pos="1 0 1"><joint name="arm" type="hinge" axis="0 1 0" damping=".1"/><geom type="capsule" fromto="0 0 0 0 0 -.5" size=".04" mass=".5"/></body></worldbody><actuator><motor joint="arm" gear="1"/></actuator></mujoco>'
+          m=mujoco.MjModel.from_xml_string(xml)
+          d=mujoco.MjData(m)
+          z0=float(d.qpos[2])
+          d.ctrl[0]=.15
+          for _ in range(1000): mujoco.mj_step(m,d)
+          assert np.isfinite(d.qpos).all()
+          assert .08 < d.qpos[2] < .15, d.qpos
+          assert abs(d.qpos[7])>.01
+          print('MuJoCo',mujoco.__version__,'CPU gravity, floor contact and actuated hinge PASS')
+          print('Initial height',z0,'Final height',d.qpos[2],'Joint angle',d.qpos[7])
+          PY
+      - name: Test Godot animation and software graphics
+        run: |
+          mkdir -p bundle/tests/godot
+          cat > bundle/tests/godot/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="Aeon CPU Test"
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > bundle/tests/godot/test.gd <<'EOF'
+          extends SceneTree
+          func _initialize():
+              var joint := Node2D.new()
+              root.add_child(joint)
+              var tween := create_tween()
+              tween.tween_property(joint, "rotation_degrees", 45.0, 0.1)
+              await tween.finished
+              assert(abs(joint.rotation_degrees - 45.0) < 0.01)
+              print("Godot headless animation PASS")
+              quit()
+          EOF
+          g="$PWD/bundle/godot/Godot_v4.5.1-stable_linux.x86_64"
+          "$g" --headless --path bundle/tests/godot --script test.gd | tee bundle/tests/godot-headless.txt
+          grep -q 'animation PASS' bundle/tests/godot-headless.txt
+          cat > bundle/tests/godot/render.gd <<'EOF'
+          extends SceneTree
+          func _initialize():
+              var rect := ColorRect.new()
+              rect.size = Vector2(160, 120)
+              rect.color = Color(0.15, 0.6, 0.9)
+              root.add_child(rect)
+              await process_frame
+              await RenderingServer.frame_post_draw
+              var im = root.get_texture().get_image()
+              assert(im != null and not im.is_empty())
+              var c = im.get_pixel(40,40)
+              assert(c.b > 0.6 and c.r < 0.4)
+              assert(im.save_png("user://cpu-render.png") == OK)
+              print("Godot software graphics PASS")
+              quit()
+          EOF
+          mkdir -p /tmp/aeon-data
+          timeout 90 xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 XDG_DATA_HOME=/tmp/aeon-data "$g" --path bundle/tests/godot --rendering-method gl_compatibility --resolution 320x240 --audio-driver Dummy --script render.gd | tee bundle/tests/godot-render.txt
+          grep -q 'software graphics PASS' bundle/tests/godot-render.txt
+          cp "$(find /tmp/aeon-data -name cpu-render.png -print -quit)" bundle/tests/
+      - name: Record checksums
+        if: always()
+        run: |
+          cd bundle
+          find godot wheels tests -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Aeon_CPU_Physics
+          path: bundle/
+          retention-days: 7
+          compression-level: 0
